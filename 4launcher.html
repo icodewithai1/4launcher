@@ -84,6 +84,7 @@
 var GTA4_ORIGIN = 'https://gta4.fiveplay.lol';
 var GTA4_CDN = 'https://cdn.fiveplay.lol/gta4';
 var GTA4_ASSET_BASE = GTA4_ORIGIN;
+var GTA4_LOCKED_EXPORTS = {"rex_web_shader_stages": 11078456, "rex_web_shader_constants": 11078456, "rex_web_set_option": 11078456};
 function GTA4_FILE_URL(path) {
   if (/^https?:/.test(path)) return path;
   if (path[0] !== '/') path = '/' + path;
@@ -541,15 +542,44 @@ var JSPI = (() => {
     return imports;
   }
 
+  // Exports the page calls that lock an engine mutex (GTA4_LOCKED_EXPORTS: name -> mutex address,
+  // found in the binary at build time). With real threads the page would just wait a moment for
+  // the mutex; here its holder may be a suspended fiber that cannot run until the page returns, so
+  // waiting would deadlock. Such a call is queued instead and made as soon as the mutex is free
+  // (all of them return nothing the page uses). Queued calls keep their order.
+  const lockedExports = (typeof GTA4_LOCKED_EXPORTS === 'object' && GTA4_LOCKED_EXPORTS) || {};
+  const deferredCalls = [];
+  let deferTimer = 0;
+  const mutexBusy = addr => heap32()[(addr + 4) / 4] !== 0;     // musl pthread_mutex_t._m_lock
+  function runDeferred() {
+    deferTimer = 0;
+    while (deferredCalls.length) {
+      const c = deferredCalls[0];
+      if (mutexBusy(c.mutex)) { deferTimer = setTimeout(runDeferred, 2); return; }
+      deferredCalls.shift();
+      try { c.call(); } catch (e) { console.error('[jspi] deferred', c.name, 'failed', e); }
+    }
+  }
   function wrapExports(exports) {
     const out = {};
     for (const [name, value] of Object.entries(exports)) {
       if (typeof value !== 'function') { out[name] = value; continue; }
-      out[name] = function () {
+      const plain = function () {
         const prev = canSuspend;
         canSuspend = false;                 // a plain JS->wasm call can never suspend
         try { return value.apply(this, arguments); }
         finally { canSuspend = prev; }
+      };
+      const mutex = lockedExports[name];
+      out[name] = mutex === undefined ? plain : function () {
+        if (current === null && (deferredCalls.length || mutexBusy(mutex))) {
+          const args = arguments;
+          deferredCalls.push({ name, mutex, call: () => plain.apply(null, args) });
+          stats.deferred = (stats.deferred || 0) + 1;
+          if (!deferTimer) deferTimer = setTimeout(runDeferred, 2);
+          return 0;
+        }
+        return plain.apply(this, arguments);
       };
     }
     return out;
@@ -579,7 +609,7 @@ var JSPI = (() => {
       out.push({ addr: a.toString(16), fiber: w.fiber && w.fiber.id, timeout: w.t, age: Math.round(performance.now() - w.since) });
     return out;
   }
-  return { dumpWaiters, dumpFibers, instantiate, pthreadCreate, threadCleanup, futexWake, schedule, notifyMailbox, stats, fibers, waiters, supported,
+  return { get deferredPending() { return deferredCalls.length; }, dumpWaiters, dumpFibers, instantiate, pthreadCreate, threadCleanup, futexWake, schedule, notifyMailbox, stats, fibers, waiters, supported,
            get canSuspend() { return canSuspend; } };
 })();
 
@@ -2059,7 +2089,12 @@ ${fields}
         Module._rex_web_shader_constants(parseInt(hash.slice(8), 16) >>> 0, parseInt(hash.slice(0, 8), 16) >>> 0,
                                          entry.constantNeed[2], entry.constantNeed[3]);
       }
-    }).catch(e => { entry.state = 'failed'; stats.missingShaders = (stats.missingShaders || 0) + 1; });
+    }).catch(e => { entry.state = 'failed'; stats.missingShaders = (stats.missingShaders || 0) + 1;
+      const retries = window.__s3dShaderRetries || (window.__s3dShaderRetries = new Map());
+      const tries = (retries.get(hash) || 0) + 1;
+      if (e !== 404 && tries <= 5) { retries.set(hash, tries);
+        setTimeout(() => { if (shaders.get(hash) === entry) shaders.delete(hash); }, 1000 * tries); }
+    });
     return entry;
   }
   // The bytes of each constant block (group 0 bindings 0 and 1, 4 KiB
@@ -13955,18 +13990,46 @@ if ((!(ENVIRONMENT_IS_PTHREAD))) {
   const stage = document.getElementById('stage') || document.getElementById('scene');
   if (stage && stage.tabIndex < 0) stage.tabIndex = 0;
   const buttonVk = [0x01, 0x04, 0x02, 0x05, 0x06];  // left, middle, right, back, forward
+  const locked = () => { const el = document.pointerLockElement; return !!el && (el === stage || stage.contains(el)); };
+  // Locks the mouse to the picture. Raw (unadjusted) movement where the browser has it; once it
+  // says it does not, plain locks only - asked for within the click, so the browser allows them.
+  let rawMovement = true, lockPending = false;
+  function lockPointer() {
+    if (locked() || lockPending || !stage.requestPointerLock) return;
+    if (window.FakeError && FakeError.shown) return;
+    let p;
+    try { p = rawMovement ? stage.requestPointerLock({ unadjustedMovement: true }) : stage.requestPointerLock(); }
+    catch (e) { rawMovement = false; try { p = stage.requestPointerLock(); } catch (_) { return; } }
+    if (!p || !p.then) return;
+    lockPending = true;
+    p.then(() => { lockPending = false; }, e => {
+      lockPending = false;
+      if (rawMovement && e && e.name === 'NotSupportedError') {
+        rawMovement = false;
+        try { const q = stage.requestPointerLock(); if (q && q.catch) q.catch(() => {}); } catch (_) {}
+      }
+    });
+  }
+  // Losing the lock (Esc, another window) lets go of the mouse buttons.
+  document.addEventListener('pointerlockchange', () => {
+    if (locked() || !started) return;
+    for (const vk of buttonVk) Module._rex_web_game_key(vk, 0);
+  });
+  // Fullscreen: Esc goes to the game (its pause menu) instead of ending the lock - holding Esc
+  // still leaves, as Chrome says - where the browser has the Keyboard Lock API.
+  document.addEventListener('fullscreenchange', () => {
+    const kb = navigator.keyboard;
+    if (!kb || !kb.lock) return;
+    if (document.fullscreenElement) kb.lock(['Escape']).catch(() => {});
+    else kb.unlock();
+  });
   const btnDownAt = {};
   addEventListener('mousedown', e => {
     if (!gameRunning()) return;
-    if (document.pointerLockElement !== stage && e.target !== stage && !stage.contains(e.target)) return;
+    if (!locked() && e.target !== stage && !stage.contains(e.target)) return;
     if (e.target && e.target.closest && e.target.closest('#bar, button, a, input, select')) return;
     stage.focus?.({ preventScroll: true });
-    if (document.pointerLockElement !== stage) {
-      try {
-        const pl = stage.requestPointerLock?.({ unadjustedMovement: true });
-        if (pl && pl.catch) pl.catch(() => stage.requestPointerLock?.());
-      } catch (_) { stage.requestPointerLock?.(); }
-    }
+    lockPointer();
     const vk = buttonVk[e.button];
     if (vk) {
       btnDownAt[vk] = performance.now();
@@ -13986,7 +14049,7 @@ if ((!(ENVIRONMENT_IS_PTHREAD))) {
   });
   stage.addEventListener('contextmenu', e => { if (started) e.preventDefault(); });
   addEventListener('mousemove', e => {
-    if (!started || document.pointerLockElement !== stage) return;
+    if (!started || !locked()) return;
     if (e.movementX || e.movementY) Module._rex_web_game_mouse(e.movementX | 0, e.movementY | 0, 0);
   });
   stage.addEventListener('wheel', e => {
@@ -14141,5 +14204,6 @@ if ((!(ENVIRONMENT_IS_PTHREAD))) {
       .catch(e => Loading.note('ABORT: ' + (e.message || e)));
   })();
 </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a62f4c1deb8dc8d0',t:'MTc5NjA5ODgwNQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a62f4c1deb8dc8d0',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a633c4099b7810f9',t:'MTc5NjE0NTY2MA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a633c4099b7810f9',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>

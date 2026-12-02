@@ -1059,6 +1059,8 @@ var JSPI = (() => {
     if (!navigator.gpu) { line('web screen: this browser has no WebGPU', true); return; }
     const adapter = await navigator.gpu.requestAdapter();
     const device = await adapter.requestDevice(Scene3D.deviceDescriptor(adapter));
+    device.lost.then(info => { window.__gpuDeviceLost = info.message || info.reason;
+      line('WebGPU device lost (' + info.reason + '): ' + info.message, true); });
     Scene3D.init(device);
     WebUi.init(device, navigator.gpu.getPreferredCanvasFormat());
     const screen = document.getElementById('screen');
@@ -1466,7 +1468,10 @@ var JSPI = (() => {
       const game = typeof Module !== 'undefined' && Module._rex_web_present_count ? Module._rex_web_present_count() : 0;
       const stats = window.scene3dStats || {};
       box.textContent = `FPS ${Math.round((shown - lastShown) / seconds)}  game ${Math.round((game - lastGame) / seconds)}  ` +
-                        `${stats.drawn || 0} draws`;
+                        `${stats.drawn || 0} draws` +
+                        (stats.remappedShaders ? `  remap ${stats.remappedShaders}` : '') +
+                        (stats.pipelineFailures ? `  PIPELINE FAILURES ${stats.pipelineFailures}` : '') +
+                        (window.__gpuDeviceLost ? `  GPU DEVICE LOST: ${window.__gpuDeviceLost}` : '');
       lastShown = shown; lastGame = game; lastAt = now;
     }, 500);
   })();
@@ -2520,6 +2525,31 @@ fn dec3n(v: u32) -> vec4<f32> {
     step();
   }
 
+  const remappedModules = new WeakMap();
+  function remapVertexLocations(descriptor) {
+    const limit = device.limits.maxVertexAttributes || 16;
+    const attrs = descriptor.vertex.buffers.flatMap(b => b.attributes);
+    if (!attrs.some(a => a.shaderLocation >= limit)) return;
+    const module = descriptor.vertex.module, code = module.rexCode;
+    const used = [...new Set(attrs.map(a => a.shaderLocation))].sort((a, b) => a - b);
+    if (!code || used.length > limit) return;
+    const map = new Map(used.map((l, i) => [l, i]));
+    const mapKey = used.join(',');
+    let byKey = remappedModules.get(module);
+    if (!byKey) remappedModules.set(module, byKey = new Map());
+    let remapped = byKey.get(mapKey);
+    if (!remapped) {
+      const fixed = code.replace(/(@vertex\s*fn shaderMain\()([\s\S]*?)(\)\s*->)/, (all, head, params, arrow) =>
+        head + params.replace(/@location\((\d+)\)/g, (m, l) => map.has(+l) ? '@location(' + map.get(+l) + ')' : m) + arrow);
+      remapped = device.createShaderModule({ code: fixed });
+      remapped.rexFit = module.rexFit; remapped.rexBias = module.rexBias;
+      byKey.set(mapKey, remapped);
+      stats.remappedShaders = (stats.remappedShaders || 0) + 1;
+    }
+    descriptor.vertex.module = remapped;
+    descriptor.vertex.buffers = descriptor.vertex.buffers.map(b => ({ ...b,
+      attributes: b.attributes.map(a => ({ ...a, shaderLocation: map.get(a.shaderLocation) })) }));
+  }
   function pipelineFor(d, vs, ps, decl) {
     const quick = quickKey(d);
     const hit = quickPipelines.get(quick);
@@ -2619,6 +2649,7 @@ fn dec3n(v: u32) -> vec4<f32> {
     descriptor.fragment = ps ? { module: ps.module, entryPoint: 'shaderMain', targets,
                                  constants: ps.alphaTest ? { rex_alpha_test: d.alphaSpec } : undefined }
       : { module: dummies.noPixel, entryPoint: 'main', targets };
+    try { remapVertexLocations(descriptor); } catch (e) { (window.scene3dErrors ??= []).push('remap: ' + e.message); }
     device.createRenderPipelineAsync(descriptor).then(p => {
       pipelines.set(fullKey, p);
       // (every quick key sharing this pipeline picks it up)
@@ -2935,6 +2966,12 @@ fn dec3n(v: u32) -> vec4<f32> {
 
     init(gpuDevice) {
       device = gpuDevice;
+      if (!device.__rexCodeHook) {
+        device.__rexCodeHook = true;
+        const createShaderModule = device.createShaderModule;
+        device.createShaderModule = function (d) { const m = createShaderModule.call(this, d);
+          try { m.rexCode = d.code; } catch (_) {} return m; };
+      }
       DEPTH = device.features.has('depth32float-stencil8') ? 'depth32float-stencil8' : 'depth24plus-stencil8';
       float32Targets = device.features.has('float32-blendable') && device.features.has('float32-filterable');
       // Kept for reloading this script into a running game:
@@ -14205,5 +14242,5 @@ if ((!(ENVIRONMENT_IS_PTHREAD))) {
   })();
 </script>
 <script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a633c4099b7810f9',t:'MTc5NjE0NTY2MA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a633c4099b7810f9',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</body>
 </html>

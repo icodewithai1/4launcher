@@ -748,19 +748,24 @@ var JSPI = (() => {
       if (!shown || page.contains(e.target)) return;
       e.stopImmediatePropagation();
     };
-    window.addEventListener('keydown', e => {
+    // (L by the key's letter as well as its position: on other layouts the key labelled L has another code)
+    const isL = e => e.code === 'KeyL' || (typeof e.key === 'string' && e.key.toLowerCase() === 'l');
+    const onKey = e => {
       if (!shown) return;
-      if (e.code === 'KeyL' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (isL(e) && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         e.stopImmediatePropagation();
         hide();
         // (its keyup must not reach the game either)
-        const swallow = u => { if (u.code === 'KeyL') { u.stopImmediatePropagation(); u.preventDefault(); window.removeEventListener('keyup', swallow, true); } };
+        const swallow = u => { if (isL(u)) { u.stopImmediatePropagation(); u.preventDefault(); window.removeEventListener('keyup', swallow, true); } };
         window.addEventListener('keyup', swallow, true);
         return;
       }
       e.stopImmediatePropagation();
-    }, true);
+    };
+    window.addEventListener('keydown', onKey, true);
+    // (and on the document too, in case something stops the window's capture listener first)
+    document.addEventListener('keydown', onKey, true);
     for (const type of ['keyup', 'keypress', 'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'contextmenu',
                         'wheel', 'pointerdown', 'pointerup', 'pointermove', 'touchstart', 'touchmove', 'touchend'])
     {
@@ -995,6 +1000,7 @@ var JSPI = (() => {
     // The disc is mounted by web_iso_mount.cpp (WasmFS fetch backend).
     // ?env=NAME=VALUE sets environment variables for the game (tracing switches).
     preRun: [() => {
+      ENV.SDL_AUDIO_DEVICE_SAMPLE_FRAMES = '4096';
       for (const pair of new URLSearchParams(location.search).getAll('env')) {
         const at = pair.indexOf('=');
         if (at > 0) ENV[pair.slice(0, at)] = pair.slice(at + 1);
@@ -1057,7 +1063,7 @@ var JSPI = (() => {
   // the frame from shared memory every animation frame.
   async function startScreen() {
     if (!navigator.gpu) { line('web screen: this browser has no WebGPU', true); return; }
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }) || await navigator.gpu.requestAdapter();
     const device = await adapter.requestDevice(Scene3D.deviceDescriptor(adapter));
     device.lost.then(info => { window.__gpuDeviceLost = info.message || info.reason;
       line('WebGPU device lost (' + info.reason + '): ' + info.message, true); });
@@ -1255,6 +1261,7 @@ var JSPI = (() => {
     // A timer, not requestAnimationFrame: that one stops while the page is
     // hidden, and a test page is often in the background.
     function draw() {
+      if (window.__gpuInFlight > 0 && performance.now() - window.__gpuSubmitAt < 1000) return;
       const memory = new DataView(wasmMemory.buffer);
       const frame = Number(Module._rex_web_frame());
       const seq = memory.getUint32(frame, true);
@@ -1385,7 +1392,7 @@ var JSPI = (() => {
       let readback = null;
       // Save a frame every 1.5 s while the game draws (fades make the first
       // frame of each screen black).
-      if (show2d && (quadCount || targetCount) && performance.now() - lastCaptureTime > 1500 && !capturing &&
+      if (window.gta4CaptureFrames && show2d && (quadCount || targetCount) && performance.now() - lastCaptureTime > 1500 && !capturing &&
           captures < 24) {
         lastCaptureTime = performance.now();
         lastSignature = signature;
@@ -1396,8 +1403,10 @@ var JSPI = (() => {
                                     [1280, 720]);
       }
       device.queue.submit([encoder.finish()]);
+      window.__gpuInFlight = (window.__gpuInFlight | 0) + 1; window.__gpuSubmitAt = performance.now();
       if (shot) shot();
-      device.queue.onSubmittedWorkDone().then(() => { buffers.forEach(b => b.destroy()); transient.forEach(b => b.destroy()); });
+      device.queue.onSubmittedWorkDone().then(() => { window.__gpuInFlight = Math.max(0, window.__gpuInFlight - 1);
+        buffers.forEach(b => b.destroy()); transient.forEach(b => b.destroy()); });
       if (readback) {
         const name = 'gta4-frame-' + String(++captures).padStart(2, '0') + '-q' + quadCount + '.png';
         const described = [];
@@ -2525,30 +2534,115 @@ fn dec3n(v: u32) -> vec4<f32> {
     step();
   }
 
-  const remappedModules = new WeakMap();
-  function remapVertexLocations(descriptor) {
-    const limit = device.limits.maxVertexAttributes || 16;
-    const attrs = descriptor.vertex.buffers.flatMap(b => b.attributes);
-    if (!attrs.some(a => a.shaderLocation >= limit)) return;
-    const module = descriptor.vertex.module, code = module.rexCode;
-    const used = [...new Set(attrs.map(a => a.shaderLocation))].sort((a, b) => a - b);
-    if (!code || used.length > limit) return;
-    const map = new Map(used.map((l, i) => [l, i]));
-    const mapKey = used.join(',');
-    let byKey = remappedModules.get(module);
-    if (!byKey) remappedModules.set(module, byKey = new Map());
-    let remapped = byKey.get(mapKey);
-    if (!remapped) {
-      const fixed = code.replace(/(@vertex\s*fn shaderMain\()([\s\S]*?)(\)\s*->)/, (all, head, params, arrow) =>
-        head + params.replace(/@location\((\d+)\)/g, (m, l) => map.has(+l) ? '@location(' + map.get(+l) + ')' : m) + arrow);
-      remapped = device.createShaderModule({ code: fixed });
-      remapped.rexFit = module.rexFit; remapped.rexBias = module.rexBias;
-      byKey.set(mapKey, remapped);
+  // ---- Fitting the translated shaders into the device's limits (single-file build) ----
+  // The translator's vertex shaders read sparse input locations (up to 17 and more) and ALL of
+  // them write 18 vec4 varyings (locations 0..17) plus a clip distance. A device with the spec's
+  // default limits (maxVertexAttributes 16, maxInterStageShaderVariables 16 - very common)
+  // rejects every such pipeline, so the world never drew and only the 2D quads (captions) showed.
+  // Per pipeline: vertex inputs are renumbered 0..n-1 (shader and buffer layouts), and the vertex
+  // shader gets a new entry point that writes only the varyings the pixel shader reads,
+  // renumbered 0..k-1, with the pixel shader's inputs renumbered to match.
+  const limitModules = new WeakMap();
+  const psInputCache = new WeakMap();
+  function cachedModule(module, key, make) {
+    let byKey = limitModules.get(module);
+    if (!byKey) limitModules.set(module, byKey = new Map());
+    let m = byKey.get(key);
+    if (!m) {
+      m = device.createShaderModule({ code: make() });
+      m.rexFit = module.rexFit; m.rexBias = module.rexBias;
+      byKey.set(key, m);
       stats.remappedShaders = (stats.remappedShaders || 0) + 1;
     }
-    descriptor.vertex.module = remapped;
-    descriptor.vertex.buffers = descriptor.vertex.buffers.map(b => ({ ...b,
-      attributes: b.attributes.map(a => ({ ...a, shaderLocation: map.get(a.shaderLocation) })) }));
+    return m;
+  }
+  const ENTRY_VS = /@vertex\s*fn shaderMain\(([\s\S]*?)\)\s*->\s*(\w+)\s*\{/;
+  const ENTRY_FS = /(@fragment\s*fn shaderMain\()([\s\S]*?)(\)\s*->)/;
+  function fsInputs(module) {
+    if (psInputCache.has(module)) return psInputCache.get(module);
+    const m = (module.rexCode || '').match(ENTRY_FS);
+    const set = m ? [...m[2].matchAll(/@location\((\d+)\)/g)].map(x => +x[1]) : [];
+    psInputCache.set(module, set);
+    return set;
+  }
+  function vsOutputs(code) {
+    const head = code.match(ENTRY_VS);
+    if (!head) return null;
+    const struct = code.match(new RegExp('struct ' + head[2] + ' \\{([\\s\\S]*?)\\n\\}'));
+    if (!struct) return null;
+    const members = [];
+    for (const line of struct[1].split('\n')) {
+      const m = line.match(/^\s*((?:@\w+(?:\([^)]*\))?\s*)+)(\w+)\s*:\s*(.+?),?\s*$/);
+      if (!m) continue;
+      const loc = m[1].match(/@location\((\d+)\)/), clip = /@builtin\(clip_distances\)/.test(m[1]);
+      members.push({ attrs: m[1].trim(), name: m[2], type: m[3].trim(), location: loc ? +loc[1] : -1,
+                     clipSlots: clip ? Math.ceil((+(m[3].match(/,\s*(\d+)\s*>/) || [0, 1])[1]) / 4) : 0 });
+    }
+    return { head, members };
+  }
+  function adaptToLimits(descriptor) {
+    const vmod = descriptor.vertex.module;
+    let code = vmod.rexCode;
+    if (!code) return;
+    const maxAttrs = device.limits.maxVertexAttributes || 16;
+    const maxInter = device.limits.maxInterStageShaderVariables || 16;
+    let key = '';
+    // 1. vertex inputs
+    const attrs = descriptor.vertex.buffers.flatMap(b => b.attributes);
+    let attrMap = null;
+    if (attrs.some(a => a.shaderLocation >= maxAttrs)) {
+      const used = [...new Set(attrs.map(a => a.shaderLocation))].sort((a, b) => a - b);
+      if (used.length <= maxAttrs) {
+        attrMap = new Map(used.map((l, i) => [l, i]));
+        key += 'a' + used.join(',');
+      }
+    }
+    // 2. varyings
+    const out = vsOutputs(code);
+    let varyMap = null, outLocs = [];
+    if (out) {
+      outLocs = out.members.filter(m => m.location >= 0).map(m => m.location);
+      const clipSlots = out.members.reduce((s, m) => s + m.clipSlots, 0);
+      if (outLocs.length && Math.max(...outLocs) + 1 + clipSlots > maxInter) {
+        const fsLocs = descriptor.fragment && descriptor.fragment.module ? fsInputs(descriptor.fragment.module) : [];
+        const keep = [...new Set(fsLocs)].filter(l => outLocs.includes(l)).sort((a, b) => a - b);
+        varyMap = new Map(keep.map((l, i) => [l, i]));
+        key += 'v' + keep.join(',');
+      }
+    }
+    if (!attrMap && !varyMap) return;
+    descriptor.vertex.module = cachedModule(vmod, key, () => {
+      let c = code;
+      if (attrMap) c = c.replace(/(@vertex\s*fn shaderMain\()([\s\S]*?)(\)\s*->)/, (all, head, params, arrow) =>
+        head + params.replace(/@location\((\d+)\)/g, (m, l) => attrMap.has(+l) ? '@location(' + attrMap.get(+l) + ')' : m) + arrow);
+      if (varyMap) {
+        const o = vsOutputs(c);
+        const params = o.head[1];
+        const inner = params.replace(/@\w+(\([^)]*\))?\s*/g, '');
+        const names = [...inner.matchAll(/(\w+)\s*:/g)].map(m => m[1]);
+        c = c.replace(ENTRY_VS, 'fn rex_vs_inner(' + inner + ') -> ' + o.head[2] + ' {');
+        const fields = [], copies = [];
+        for (const m of o.members) {
+          if (m.location < 0) { fields.push('    ' + m.attrs + ' ' + m.name + ': ' + m.type + ','); copies.push('r.' + m.name + ' = o.' + m.name + ';'); }
+          else if (varyMap.has(m.location)) {
+            fields.push('    ' + m.attrs.replace(/@location\(\d+\)/, '@location(' + varyMap.get(m.location) + ')') + ' ' + m.name + ': ' + m.type + ',');
+            copies.push('r.' + m.name + ' = o.' + m.name + ';');
+          }
+        }
+        c += '\nstruct RexVertexOut {\n' + fields.join('\n') + '\n}\n' +
+             '@vertex fn shaderMain(' + params + ') -> RexVertexOut {\n    let o = rex_vs_inner(' + names.join(', ') + ');\n' +
+             '    var r: RexVertexOut;\n    ' + copies.join('\n    ') + '\n    return r;\n}\n';
+      }
+      return c;
+    });
+    if (attrMap) descriptor.vertex.buffers = descriptor.vertex.buffers.map(b => ({ ...b,
+      attributes: b.attributes.map(a => ({ ...a, shaderLocation: attrMap.get(a.shaderLocation) })) }));
+    if (varyMap && descriptor.fragment && descriptor.fragment.module && descriptor.fragment.module.rexCode) {
+      const fmod = descriptor.fragment.module, fcode = fmod.rexCode;
+      const fkey = 'f' + [...varyMap].map(p => p.join(':')).join(',');
+      descriptor.fragment.module = cachedModule(fmod, fkey, () => fcode.replace(ENTRY_FS, (all, head, params, arrow) =>
+        head + params.replace(/@location\((\d+)\)/g, (m, l) => varyMap.has(+l) ? '@location(' + varyMap.get(+l) + ')' : m) + arrow));
+    }
   }
   function pipelineFor(d, vs, ps, decl) {
     const quick = quickKey(d);
@@ -2649,7 +2743,7 @@ fn dec3n(v: u32) -> vec4<f32> {
     descriptor.fragment = ps ? { module: ps.module, entryPoint: 'shaderMain', targets,
                                  constants: ps.alphaTest ? { rex_alpha_test: d.alphaSpec } : undefined }
       : { module: dummies.noPixel, entryPoint: 'main', targets };
-    try { remapVertexLocations(descriptor); } catch (e) { (window.scene3dErrors ??= []).push('remap: ' + e.message); }
+    try { adaptToLimits(descriptor); } catch (e) { (window.scene3dErrors ??= []).push('remap: ' + e.message); }
     device.createRenderPipelineAsync(descriptor).then(p => {
       pipelines.set(fullKey, p);
       // (every quick key sharing this pipeline picks it up)
@@ -4240,7 +4334,7 @@ window.WebUi = (() => {
             mouse.wheel = 0;
             mouse.clicked = false;
           }
-          if (performance.now() - lastGameFrame > 100) this.drawAlone();
+          if (performance.now() - lastGameFrame > (lastGameFrame ? 3000 : 100)) this.drawAlone();
         } catch (e) {
           if (!window.webUiError) console.error('webui', window.webUiError = e.stack || e);
         }
@@ -4254,13 +4348,17 @@ window.WebUi = (() => {
       const frame = Number(Module._rex_web_ui_frame());
       const sequence = m.getUint32(frame, true);
       if (sequence === lastSequence) return;
+      // (the same GPU gate as the page's draw(): never block the thread on the canvas)
+      if (window.__gpuInFlight > 0 && performance.now() - window.__gpuSubmitAt < 1000) return;
       const encoder = device.createCommandEncoder();
       const transient = [];
       this.draw(encoder, Scene3D.canvasTexture().createView(), true, transient);
       const shot = Scene3D.captureCanvas(encoder);  // (Scene3D.shotName: a test capture)
       device.queue.submit([encoder.finish()]);
+      window.__gpuInFlight = (window.__gpuInFlight | 0) + 1; window.__gpuSubmitAt = performance.now();
       if (shot) shot();
-      device.queue.onSubmittedWorkDone().then(() => transient.forEach(b => b.destroy()));
+      device.queue.onSubmittedWorkDone().then(() => { window.__gpuInFlight = Math.max(0, window.__gpuInFlight - 1);
+        transient.forEach(b => b.destroy()); });
     },
     // Records the latest overlay frame onto `view` (cleared first if `clear`).
     draw(encoder, view, clear, transient) {

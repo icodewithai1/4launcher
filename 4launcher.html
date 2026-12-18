@@ -3,7 +3,7 @@
 <!--
   MEGA auto-runner: fetches the file from the public MEGA folder below, decrypts it
   locally in the browser (MEGA end-to-end AES-128-CTR scheme, keys stay on this page),
-  and runs it in a full-viewport, fully-enabled sandboxed iframe. No UI: a plain
+  and runs it in a full-viewport, unsandboxed iframe with delegated browser features. No UI: a plain
   loading indicator disappears when the content takes over; clicking anywhere enters
   real browser fullscreen (browsers only allow fullscreen after a user gesture).
   Note: needs real network access - if shown in a sandboxed preview pane without
@@ -38,7 +38,7 @@
 <body>
 <div id="loader">Loading…</div>
 <div id="hint">Click anywhere for fullscreen</div>
-<iframe id="frame" title="content" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock allow-orientation-lock allow-presentation" allow="autoplay; fullscreen; clipboard-read; clipboard-write; gamepad"></iframe>
+<iframe id="frame" title="content" allow="accelerometer *; autoplay *; camera *; clipboard-read *; clipboard-write *; display-capture *; encrypted-media *; fullscreen *; gamepad *; geolocation *; gyroscope *; magnetometer *; microphone *; midi *; payment *; picture-in-picture *; screen-wake-lock *; usb *; web-share *; xr-spatial-tracking *" allowfullscreen></iframe>
 
 <script>
 /*CORE-START*/
@@ -378,5 +378,6 @@ async function run() {
 
 run();
 </script>
-</body>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6ba02a41e65f733',t:'MTc5NzU1MzMxNg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6ba02a41e65f733',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>

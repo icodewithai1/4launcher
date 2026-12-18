@@ -351,6 +351,35 @@ function armGesture() {
   setTimeout(() => { hint.style.opacity = '0'; }, 6000);
 }
 
+/* ---------------- Real access to the iframe ----------------
+   After the content loads, these are available on the top page
+   (and in the devtools console):
+     frame            - the <iframe> element
+     gameWindow       - frame.contentWindow  (same-origin, full access)
+     gameDocument     - frame.contentDocument
+     runInFrame(code) - eval a string / call a function inside the iframe
+     frame events     - 'framechange' fires on window when access is (re)established
+   Click events / keys inside the iframe can also be listened to via gameWindow.addEventListener. */
+function hasAccess() {
+  try { return !!(frame.contentWindow && frame.contentWindow.document && frame.contentWindow.document.documentElement); }
+  catch (e) { return false; }
+}
+function exposeFrame(ok) {
+  window.frame = frame;
+  if (!ok) { console.warn('[launcher] iframe loaded but is cross-origin; direct access unavailable.'); return; }
+  Object.defineProperty(window, 'gameWindow',   { configurable: true, get: () => frame.contentWindow });
+  Object.defineProperty(window, 'gameDocument', { configurable: true, get: () => frame.contentDocument });
+  window.runInFrame = (codeOrFn, ...args) => {
+    const w = frame.contentWindow;
+    if (typeof codeOrFn === 'function') return codeOrFn.apply(w, [w, ...args]);
+    return w.eval(String(codeOrFn));
+  };
+  // Keep access alive across in-frame navigations/reloads
+  frame.addEventListener('load', () => window.dispatchEvent(new CustomEvent('framechange', { detail: { window: frame.contentWindow } })));
+  window.dispatchEvent(new CustomEvent('framechange', { detail: { window: frame.contentWindow } }));
+  console.info('[launcher] iframe ready: use frame, gameWindow, gameDocument, runInFrame(code)');
+}
+
 async function run() {
   try {
     setLoader('Loading folder…');
@@ -364,11 +393,24 @@ async function run() {
       setLoader('Downloading ' + file.name + ' … ' + fmtPct(l, t));
     });
     setLoader('Starting…');
+    const text = new TextDecoder('utf-8').decode(bytes);
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'text/html' }));
-    frame.addEventListener('load', () => {
+    let usedSrcdoc = false;
+
+    frame.addEventListener('load', function onLoad() {
+      // Verify we truly have same-origin access; if not, reload via srcdoc,
+      // which always inherits this page's origin.
+      if (!hasAccess() && !usedSrcdoc) {
+        usedSrcdoc = true;
+        frame.removeAttribute('src');
+        frame.srcdoc = text;
+        return;
+      }
       loader.remove();
+      exposeFrame(hasAccess());
       requestFullscreen();
-    }, { once: true });
+    });
+
     frame.src = blobUrl;
     frame.style.display = 'block';
   } catch (e) {
